@@ -1,0 +1,16 @@
+# Foundry build artifacts
+celo/out/
+celo/cache/
+celo/broadcast/
+
+# Secrets — celo/.env holds the deployer PRIVATE_KEY (also the contract owner). Never commit.
+.env
+.env.local
+.env.*.local
+
+# Node (stacks/ uses Clarinet + vitest)
+node_modules/
+
+# OS / editor
+.DS_Store
+*.swp
