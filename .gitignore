@@ -5,8 +5,8 @@ celo/broadcast/
 
 # Secrets — celo/.env holds the deployer PRIVATE_KEY (also the contract owner). Never commit.
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
 
 # Node (stacks/ uses Clarinet + vitest)
 node_modules/
