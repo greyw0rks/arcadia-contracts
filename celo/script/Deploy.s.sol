@@ -26,10 +26,12 @@ import {TestUSD}          from "../src/TestUSD.sol";
  *   USDC_ADDRESS       USDC  0xcebA9300f2b948710d2653dD7B07f33A8B32118C  (6 dec)
  *   USDT_ADDRESS       USDT  0x48065fbBE25f71C9282ddf5e1cD6D6A887483D5e  (6 dec)
  *
- *   Per-token stake caps (in token base units):
- *   CUSD_MAX_STAKE     default 5e18  ($5 for 18-dec USDm)
- *   USDC_MAX_STAKE     default 5e6   ($5 for 6-dec USDC)
- *   USDT_MAX_STAKE     default 5e6   ($5 for 6-dec USDT)
+ *   Per-token stake caps (in token base units). Defaults match MAX_STAKE in the backend's
+ *   server/difficulty.ts — keep the two in step or the contract will accept stakes the app
+ *   never offers:
+ *   CUSD_MAX_STAKE     default 1e18  ($1 for 18-dec USDm)
+ *   USDC_MAX_STAKE     default 1e6   ($1 for 6-dec USDC)
+ *   USDT_MAX_STAKE     default 1e6   ($1 for 6-dec USDT)
  *
  *   TREASURY_FUND      amount of USDm (base units) to seed into the payout pool; 0 to skip
  *
@@ -54,6 +56,14 @@ contract Deploy is Script {
         uint64  sessionTtl   = uint64(vm.envOr("SESSION_TTL",    uint256(3600)));
         uint256 fundAmount   = vm.envOr("TREASURY_FUND",         uint256(0));
 
+        // The signer is only ever correct if it matches the key the backend actually signs
+        // with. TRUSTED_SIGNER in .env drifted once already: the live contract was rotated
+        // via setSigner after deploy, and .env kept recording the original address. A
+        // redeploy from that stale value would have baked in a signer the backend does not
+        // hold, and every settle() would revert with BadSignature.
+        require(signer != address(0), "TRUSTED_SIGNER unset");
+        require(signer != deployer,   "TRUSTED_SIGNER must not be the deployer key");
+
         vm.startBroadcast(pk);
 
         // ── 1. Deploy v2 contract ─────────────────────────────────────────────
@@ -71,9 +81,14 @@ contract Deploy is Script {
                 "mainnet: CUSD_ADDRESS, USDC_ADDRESS, USDT_ADDRESS required"
             );
 
-            uint256 cusdMax = vm.envOr("CUSD_MAX_STAKE", uint256(5e18));
-            uint256 usdcMax = vm.envOr("USDC_MAX_STAKE", uint256(5e6));
-            uint256 usdtMax = vm.envOr("USDT_MAX_STAKE", uint256(5e6));
+            // Defaults mirror MAX_STAKE in the backend's server/difficulty.ts ($1). They were
+            // 5e18/5e6 here, which is how the live mainnet contract ended up allowing $5 while
+            // the app only ever offers $1 — the app is stricter, so it is a consistency gap
+            // rather than a drain, but a direct contract call could still stake five times the
+            // intended maximum. Keep these two in step.
+            uint256 cusdMax = vm.envOr("CUSD_MAX_STAKE", uint256(1e18));
+            uint256 usdcMax = vm.envOr("USDC_MAX_STAKE", uint256(1e6));
+            uint256 usdtMax = vm.envOr("USDT_MAX_STAKE", uint256(1e6));
 
             // setMaxStake before enableToken so the cap is live when the first session can start.
             arcade.setMaxStake(cusd, cusdMax);
@@ -97,7 +112,7 @@ contract Deploy is Script {
             if (fundAmount > 0) console2.log("Pool seeded (USDm):", fundAmount);
         } else {
             // Testnet: deploy a mintable TestUSD stand-in.
-            uint256 cusdMax = vm.envOr("CUSD_MAX_STAKE", uint256(5e18));
+            uint256 cusdMax = vm.envOr("CUSD_MAX_STAKE", uint256(1e18));
             TestUSD testToken = new TestUSD();
             testToken.mint(deployer, 1_000_000 ether);
 
