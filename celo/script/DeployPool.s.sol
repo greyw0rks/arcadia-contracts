@@ -66,19 +66,15 @@ contract DeployPool is Script {
         pool = new ArcadiaPool(owner, signer, rakeBps, claimWindow);
 
         if (isMainnet) {
+            // Ranked (V2) is single-token cUSD/USDm — see docs/V2_MULTI_TOKEN.md. Only USDm is
+            // enabled here; multi-token play lives in Casual (V1). Enabling extra tokens the pool
+            // never opens a week for would only add surface area and deploy gas.
             address cusd = vm.envAddress("CUSD_ADDRESS");
-            address usdc = vm.envAddress("USDC_ADDRESS");
-            address usdt = vm.envAddress("USDT_ADDRESS");
-            require(
-                cusd != address(0) && usdc != address(0) && usdt != address(0),
-                "mainnet: CUSD_ADDRESS, USDC_ADDRESS, USDT_ADDRESS required"
-            );
+            require(cusd != address(0), "mainnet: CUSD_ADDRESS required");
             pool.enableToken(cusd, true);
-            pool.enableToken(usdc, true);
-            pool.enableToken(usdt, true);
 
             console2.log("ArcadiaPool (mainnet):", address(pool));
-            console2.log("  tokens: USDm/USDC/USDT enabled");
+            console2.log("  token: USDm enabled (Ranked is USDm-only)");
         } else {
             TestUSD test = new TestUSD();
             pool.enableToken(address(test), true);

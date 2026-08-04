@@ -89,6 +89,12 @@ contract ArcadiaPool is Ownable, Pausable, ReentrancyGuard, EIP712 {
     /// weekId => player => total contributed. Basis for the refund path if results never land.
     mapping(uint256 => mapping(address => uint256)) public contributed;
 
+    /// player => UTC day index (unix days) of their last check-in, PLUS ONE. Zero means "never".
+    /// The offset exists because day 0 is a real value and an unset mapping slot is also 0, so
+    /// without it a player who has never checked in reads as already checked in. Use
+    /// lastCheckInDay() rather than reading this directly.
+    mapping(address => uint256) public checkInCursor;
+
     // ── Errors ────────────────────────────────────────────────────────────────
 
     error ZeroAddress();
@@ -111,6 +117,7 @@ contract ArcadiaPool is Ownable, Pausable, ReentrancyGuard, EIP712 {
     error ResultsPublished(uint256 weekId);
     error AmountExceedsFree(uint256 requested, uint256 available);
     error NoRollForwardTarget();
+    error AlreadyCheckedIn(address player, uint256 day);
 
     // ── Events ────────────────────────────────────────────────────────────────
 
@@ -124,6 +131,9 @@ contract ArcadiaPool is Ownable, Pausable, ReentrancyGuard, EIP712 {
     event FreeWithdrawn(address indexed token, uint256 amount, address to);
     event SignerUpdated(address oldSigner, address newSigner);
     event TokenEnabled(address token, bool enabled);
+
+    /// @notice A player opened their play day. Free-value, no token movement — see checkIn().
+    event CheckedIn(address indexed player, uint256 indexed day, uint256 weekId);
 
     // Entry kinds, for off-chain accounting.
     uint8 private constant KIND_ENTRY  = 0;
@@ -172,6 +182,45 @@ contract ArcadiaPool is Ownable, Pausable, ReentrancyGuard, EIP712 {
         _contribute(weekId, amount, KIND_TICKET);
     }
 
+    // ── Daily check-in ────────────────────────────────────────────────────────
+
+    /// @notice Open today's play. Unlocks the day's free-round allowance off-chain.
+    ///
+    /// @dev Deliberately touches NO money. It moves no tokens, reads no week state and cannot
+    ///      revert on pot or rake conditions — so the worst a bug here can do is deny someone their
+    ///      free rounds. It is placed outside the money paths for exactly that reason, and is
+    ///      `whenNotPaused` only so a paused contract stops issuing activity it cannot honour.
+    ///
+    ///      The day index is `block.timestamp / 1 days` — unix days, UTC, matching dayKeyFor() in
+    ///      server/v2/week.ts. Both sides must agree or a player checks in and the backend still
+    ///      considers the day unopened.
+    ///
+    ///      Idempotent per day by construction: a second call in the same UTC day reverts with
+    ///      AlreadyCheckedIn rather than emitting again. That matters for what this is FOR — one
+    ///      event per player per active day is a truthful activity record; unbounded repeats would
+    ///      be self-generated volume, which is both dishonest and trivially discounted.
+    ///
+    ///      `weekId` is emitted for off-chain joins only. It is NOT validated: a check-in is not a
+    ///      contribution, and requiring an open week would make the first check-in of a week fail
+    ///      before the operator opens it.
+    function checkIn(uint256 weekId) external whenNotPaused {
+        uint256 today = block.timestamp / 1 days;
+        if (checkInCursor[msg.sender] == today + 1) revert AlreadyCheckedIn(msg.sender, today);
+        checkInCursor[msg.sender] = today + 1;
+        emit CheckedIn(msg.sender, today, weekId);
+    }
+
+    /// @notice Whether `player` has already opened the current UTC day.
+    function checkedInToday(address player) external view returns (bool) {
+        return checkInCursor[player] == block.timestamp / 1 days + 1;
+    }
+
+    /// @notice Day index of `player`'s last check-in, and whether they have ever checked in.
+    function lastCheckInDay(address player) external view returns (uint256 day, bool everCheckedIn) {
+        uint256 cursor = checkInCursor[player];
+        return (cursor == 0 ? 0 : cursor - 1, cursor != 0);
+    }
+
     function closeWeek(uint256 weekId) external onlyOwner {
         Week storage w = _weeks[weekId];
         if (w.status != WeekStatus.Open) revert WeekNotOpen(weekId);
@@ -198,6 +247,15 @@ contract ArcadiaPool is Ownable, Pausable, ReentrancyGuard, EIP712 {
         if (w.status == WeekStatus.Published || w.status == WeekStatus.Swept)
             revert AlreadyPublished(weekId);
         if (w.status != WeekStatus.Closed) revert WeekNotClosed(weekId);
+
+        // Once the refund window is open, players may already have pulled their contributions back
+        // via refund() — which does not set hasClaimed. Publishing after that point would let a
+        // refunded player also claim against the root (double-dip, bounded by the pot but corrupting
+        // the tally). Make "never published in time" terminal: after this deadline only refunds drain
+        // the week. See docs/V2_POOL_AUDIT.md, finding M-1.
+        uint64 refundOpensAt = w.closedAt + claimWindow;
+        if (block.timestamp > refundOpensAt) revert ClaimWindowClosed(refundOpensAt);
+
         if (totalPayout > w.pot) revert PayoutExceedsPot(totalPayout, w.pot);
 
         bytes32 structHash = keccak256(abi.encode(RESULTS_TYPEHASH, weekId, root, totalPayout));

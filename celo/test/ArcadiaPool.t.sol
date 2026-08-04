@@ -360,6 +360,40 @@ contract ArcadiaPoolTest is Test {
         pool.refund(WEEK);
     }
 
+    /// M-1 (see docs/V2_POOL_AUDIT.md): once the refund window is open, publishResults must be
+    /// terminal — otherwise a player who already refunded could also claim against a late-published
+    /// root. The publish is rejected at exactly closedAt + claimWindow + 1.
+    function test_cannotPublishOnceRefundWindowIsOpen() public {
+        vm.prank(alice); pool.enter(WEEK, ENTRY);
+        vm.prank(bob);   pool.enter(WEEK, ENTRY);
+        vm.prank(owner); pool.closeWeek(WEEK);
+
+        uint64 refundOpensAt = pool.getWeek(WEEK).closedAt + CLAIM_WINDOW;
+        vm.warp(uint256(refundOpensAt) + 1);
+
+        // Alice refunds first — this is what a late publish would let her double-collect on.
+        vm.prank(alice); pool.refund(WEEK);
+
+        bytes32 root = _leaf(WEEK, alice, ENTRY);
+        bytes memory sig = _sign(WEEK, root, ENTRY);
+        vm.expectRevert(abi.encodeWithSelector(ArcadiaPool.ClaimWindowClosed.selector, refundOpensAt));
+        pool.publishResults(WEEK, root, ENTRY, sig);
+    }
+
+    /// The boundary: publishing is still allowed at exactly the deadline, only rejected after it.
+    function test_canStillPublishAtTheRefundDeadline() public {
+        vm.prank(alice); pool.enter(WEEK, ENTRY);
+        vm.prank(owner); pool.closeWeek(WEEK);
+
+        uint64 refundOpensAt = pool.getWeek(WEEK).closedAt + CLAIM_WINDOW;
+        vm.warp(refundOpensAt); // exactly at the deadline — not past it
+
+        uint256 pay = _net(ENTRY); // the pot is net of rake
+        bytes32 root = _leaf(WEEK, alice, pay);
+        pool.publishResults(WEEK, root, pay, _sign(WEEK, root, pay));
+        assertEq(uint8(pool.getWeek(WEEK).status), uint8(ArcadiaPool.WeekStatus.Published));
+    }
+
     // ── pause must not strand funds ───────────────────────────────────────────
 
     function test_pauseBlocksEntriesButNotClaims() public {
@@ -405,5 +439,103 @@ contract ArcadiaPoolTest is Test {
 
     function test_leafForMatchesTheContractsOwnHashing() public view {
         assertEq(pool.leafFor(WEEK, alice, 1e18), _leaf(WEEK, alice, 1e18));
+    }
+
+    // ── daily check-in ────────────────────────────────────────────────────────
+
+    function test_checkInIsOncePerUtcDay() public {
+        vm.warp(1 days * 20_000 + 3 hours);
+        uint256 today = block.timestamp / 1 days;
+
+        vm.prank(alice);
+        pool.checkIn(WEEK);
+        assertTrue(pool.checkedInToday(alice));
+        (uint256 day, bool ever) = pool.lastCheckInDay(alice);
+        assertEq(day, today);
+        assertTrue(ever);
+
+        // Later the same UTC day — one activity record per player per day, not unbounded repeats.
+        vm.warp(block.timestamp + 10 hours);
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(ArcadiaPool.AlreadyCheckedIn.selector, alice, today));
+        pool.checkIn(WEEK);
+
+        // Next UTC day it opens again.
+        vm.warp((today + 1) * 1 days + 1);
+        assertFalse(pool.checkedInToday(alice));
+        vm.prank(alice);
+        pool.checkIn(WEEK);
+        (day,) = pool.lastCheckInDay(alice);
+        assertEq(day, today + 1);
+    }
+
+    /// Regression: an unset mapping slot is 0 and day 0 is a real day, so a naive
+    /// `lastCheckIn[p] == today` reads every player as already checked in at the unix epoch —
+    /// which is also Foundry's default block timestamp. The cursor is stored offset by one.
+    function test_checkInWorksOnDayZero() public {
+        vm.warp(0);
+        assertFalse(pool.checkedInToday(alice));
+        (, bool ever) = pool.lastCheckInDay(alice);
+        assertFalse(ever);
+
+        vm.prank(alice);
+        pool.checkIn(WEEK);
+        assertTrue(pool.checkedInToday(alice));
+
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(ArcadiaPool.AlreadyCheckedIn.selector, alice, 0));
+        pool.checkIn(WEEK);
+    }
+
+    function test_checkInIsPerPlayer() public {
+        vm.prank(alice);
+        pool.checkIn(WEEK);
+        assertTrue(pool.checkedInToday(alice));
+        // Alice checking in must not open Bob's day.
+        assertFalse(pool.checkedInToday(bob));
+
+        vm.prank(bob);
+        pool.checkIn(WEEK);
+        assertTrue(pool.checkedInToday(bob));
+    }
+
+    /// The property that keeps this safe to add to a money contract: it moves nothing.
+    function test_checkInTouchesNoMoney() public {
+        vm.prank(alice);
+        pool.enter(WEEK, ENTRY);
+
+        uint256 potBefore    = pool.getWeek(WEEK).pot;
+        uint256 rakeBefore   = pool.freeTreasury(address(token));
+        uint256 balBefore    = token.balanceOf(address(pool));
+        uint256 aliceBefore  = token.balanceOf(alice);
+        uint256 contribBefore = pool.contributed(WEEK, alice);
+
+        vm.prank(alice);
+        pool.checkIn(WEEK);
+
+        assertEq(pool.getWeek(WEEK).pot, potBefore);
+        assertEq(pool.freeTreasury(address(token)), rakeBefore);
+        assertEq(token.balanceOf(address(pool)), balBefore);
+        assertEq(token.balanceOf(alice), aliceBefore);
+        assertEq(pool.contributed(WEEK, alice), contribBefore);
+        assertEq(pool.getWeek(WEEK).entrants, 1);
+    }
+
+    /// A check-in is not a contribution, so it must not depend on week state — otherwise the first
+    /// check-in of a week fails until the operator opens it.
+    function test_checkInWorksForAnUnopenedWeek() public {
+        vm.prank(alice);
+        pool.checkIn(999_999);
+        assertTrue(pool.checkedInToday(alice));
+        // Emitting a weekId did not bring that week into existence.
+        assertEq(uint8(pool.getWeek(999_999).status), uint8(0));
+    }
+
+    function test_checkInHaltsWhenPaused() public {
+        vm.prank(owner);
+        pool.pause();
+        vm.prank(alice);
+        vm.expectRevert();
+        pool.checkIn(WEEK);
     }
 }
